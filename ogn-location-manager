@@ -146,26 +146,130 @@ def discover_ogn_config(launcher):
     return configs[0]
 
 
-def extract_block(text, name):
-    match = re.search(
-        rf"\b{re.escape(name)}\s*:\s*\{{", text
-    )
 
-    if not match:
-        stop(f"Cannot find {name} section.")
+def _skip_quoted(text, index):
+    quote = text[index]
+    index += 1
 
-    start = match.end()
+    while index < len(text):
+        if text[index] == "\\":
+            index += 2
+        elif text[index] == quote:
+            return index + 1
+        else:
+            index += 1
+
+    return len(text)
+
+
+def _skip_line_comment(text, index):
+    newline = text.find("\n", index)
+    return len(text) if newline == -1 else newline + 1
+
+
+def _skip_block_comment(text, index):
+    end = text.find("*/", index + 2)
+    return len(text) if end == -1 else end + 2
+
+
+def _find_matching_brace(text, opening, section):
     depth = 1
+    index = opening + 1
 
-    for pos in range(start, len(text)):
-        if text[pos] == "{":
+    while index < len(text):
+        char = text[index]
+
+        if char in ("'", '"'):
+            index = _skip_quoted(text, index)
+
+        elif char == "#":
+            index = _skip_line_comment(text, index)
+
+        elif text.startswith("//", index):
+            index = _skip_line_comment(text, index + 2)
+
+        elif text.startswith("/*", index):
+            index = _skip_block_comment(text, index)
+
+        elif char == "{":
             depth += 1
-        elif text[pos] == "}":
-            depth -= 1
-            if depth == 0:
-                return text[start:pos]
+            index += 1
 
-    stop(f"Cannot read {name} section.")
+        elif char == "}":
+            depth -= 1
+
+            if depth == 0:
+                return index
+
+            index += 1
+
+        else:
+            index += 1
+
+    stop(f"Cannot read {section} section.")
+
+
+def _section_bounds(text, name):
+    index = 0
+
+    while index < len(text):
+        char = text[index]
+
+        if char in ("'", '"'):
+            index = _skip_quoted(text, index)
+            continue
+
+        if char == "#":
+            index = _skip_line_comment(text, index)
+            continue
+
+        if text.startswith("//", index):
+            index = _skip_line_comment(text, index + 2)
+            continue
+
+        if text.startswith("/*", index):
+            index = _skip_block_comment(text, index)
+            continue
+
+        if char.isalpha() or char == "_":
+            start = index
+            index += 1
+
+            while index < len(text) and (
+                text[index].isalnum() or text[index] == "_"
+            ):
+                index += 1
+
+            token = text[start:index]
+
+            if token == name:
+                cursor = index
+
+                while cursor < len(text) and text[cursor].isspace():
+                    cursor += 1
+
+                if cursor < len(text) and text[cursor] == ":":
+                    cursor += 1
+
+                    while cursor < len(text) and text[cursor].isspace():
+                        cursor += 1
+
+                    if cursor < len(text) and text[cursor] == "{":
+                        closing = _find_matching_brace(
+                            text, cursor, name
+                        )
+                        return cursor + 1, closing
+
+            continue
+
+        index += 1
+
+    stop(f"Cannot find {name} section.")
+
+
+def extract_block(text, name):
+    start, end = _section_bounds(text, name)
+    return text[start:end]
 
 
 def read_value(block, name):
@@ -180,29 +284,9 @@ def read_value(block, name):
     return match.group(1).strip().strip('"')
 
 
+
 def update_value(text, section, name, value):
-    header = re.search(
-        rf"\b{re.escape(section)}\s*:\s*\{{",
-        text
-    )
-
-    if not header:
-        stop(f"Cannot find {section} section.")
-
-    body_start = header.end()
-    depth = 1
-
-    for pos in range(body_start, len(text)):
-        if text[pos] == "{":
-            depth += 1
-        elif text[pos] == "}":
-            depth -= 1
-            if depth == 0:
-                body_end = pos
-                break
-    else:
-        stop(f"Cannot read {section} section.")
-
+    body_start, body_end = _section_bounds(text, section)
     body = text[body_start:body_end]
 
     field = re.search(
