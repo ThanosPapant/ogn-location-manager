@@ -32,7 +32,21 @@ guided process for updating the station identity and location.
 - Service and process verification after restart.
 - Automatic rollback attempts if an operation fails.
 - Optional FlightLGo synchronization.
+## How is the receiver's location determined?
 
+OGN Location Manager does not guess the receiver's physical location or rely on IP-based geolocation services.
+
+First, it automatically identifies the active OGN receiver installation and traces its startup configuration to locate the actual configuration file used by that receiver. If it cannot identify exactly one active OGN configuration, it stops without making changes.
+
+It then displays the detected station callsign and the current latitude, longitude and altitude.
+
+The administrator enters the new coordinates, preferably obtained from a GPS device or another reliable source at the receiver's actual installation site. The tool does not independently verify the receiver's physical position.
+
+Before applying any changes, the tool displays the proposed updates for review and requires explicit confirmation by typing `YES`.
+
+It also creates and verifies backups before making changes, and checks the relevant services and processes after the update.
+
+**In short:** the tool identifies the correct active OGN configuration; the administrator verifies the receiver's actual physical location and approves the new coordinates.
 ## FlightLGo integration
 
 FlightLGo integration is automatic when a compatible installation is
