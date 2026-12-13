@@ -211,5 +211,75 @@ class TestInstallationScripts(unittest.TestCase):
             self.assertEqual(uninstaller.read_text(), "OLD UNINSTALLER")
 
 
+    def test_uninstaller_preserves_backups_and_flightlgo(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = os.environ.copy()
+            env["DESTDIR"] = directory
+            env["PREFIX"] = "/usr/local"
+
+            install = subprocess.run(
+                ["bash", str(INSTALLER)],
+                env=env,
+                capture_output=True,
+                text=True
+            )
+            self.assertEqual(install.returncode, 0, msg=install.stderr)
+
+            root = Path(directory)
+
+            backup_dir = root / "etc/rtlsdr-ogn"
+            backup_dir.mkdir(parents=True)
+            backup = backup_dir / "Template.conf.backup"
+            backup.write_text("Original OGN backup")
+
+            flightlgo_dir = root / "home/pi/flightLGo"
+            flightlgo_dir.mkdir(parents=True)
+            flightlgo_config = flightlgo_dir / ".env"
+            flightlgo_config.write_text("LAT=40.84\nLNG=21.82\n")
+            flightlgo_backup = flightlgo_dir / ".env.backup"
+            flightlgo_backup.write_text("Previous FlightLGo settings")
+
+            uninstaller = (
+                root / "usr/local/lib/ogn-location-manager/uninstall.sh"
+            )
+
+            result = subprocess.run(
+                ["bash", str(uninstaller)],
+                env=env,
+                capture_output=True,
+                text=True
+            )
+
+            self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
+            self.assertEqual(backup.read_text(), "Original OGN backup")
+            self.assertEqual(
+                flightlgo_config.read_text(),
+                "LAT=40.84\nLNG=21.82\n"
+            )
+            self.assertEqual(
+                flightlgo_backup.read_text(),
+                "Previous FlightLGo settings"
+            )
+
+    def test_uninstaller_when_not_installed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = os.environ.copy()
+            env["DESTDIR"] = directory
+            env["PREFIX"] = "/usr/local"
+
+            result = subprocess.run(
+                ["bash", str(UNINSTALLER)],
+                env=env,
+                capture_output=True,
+                text=True
+            )
+
+            self.assertEqual(result.returncode, 0, msg=result.stderr)
+            self.assertIn(
+                "does not appear to be installed",
+                result.stdout
+            )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
