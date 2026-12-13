@@ -372,24 +372,39 @@ def discover_flightlgo():
         )
 
         if not env_match:
-            continue
+            stop(
+                f"FlightLGo service {unit} was detected, but its "
+                ".env file could not be identified. No changes were made."
+            )
 
         env_file = Path(env_match.group(1))
 
         if not env_file.is_file():
-            continue
+            stop(
+                f"FlightLGo configuration file not found: {env_file}. "
+                "No changes were made."
+            )
 
         try:
             content = read_file_text(env_file)
-        except OSError:
-            continue
+        except OSError as error:
+            stop(
+                f"Cannot read FlightLGo configuration {env_file}: {error}. "
+                "No changes were made."
+            )
 
         required = ("ICAO", "LAT", "LNG", "RADIUS")
-        if not all(
-            re.search(rf"(?m)^\s*{key}=", content)
-            for key in required
-        ):
-            continue
+        missing = [
+            key for key in required
+            if not re.search(rf"(?m)^\s*{key}=", content)
+        ]
+
+        if missing:
+            stop(
+                f"FlightLGo configuration is incomplete: "
+                f"{', '.join(missing)} missing in {env_file}. "
+                "No changes were made."
+            )
 
         matches.append((unit, env_file))
 
