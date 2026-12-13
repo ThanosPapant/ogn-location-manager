@@ -123,5 +123,93 @@ class TestInstallationScripts(unittest.TestCase):
             self.assertNotIn("/etc/rtlsdr-ogn", content)
 
 
+    def test_reinstallation_replaces_previous_version(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = os.environ.copy()
+            env["DESTDIR"] = directory
+            env["PREFIX"] = "/usr/local"
+
+            first = subprocess.run(
+                ["bash", str(INSTALLER)],
+                env=env,
+                capture_output=True,
+                text=True
+            )
+            self.assertEqual(first.returncode, 0, msg=first.stderr)
+
+            root = Path(directory)
+            executable = root / "usr/local/bin/ogn-location-manager"
+            executable.write_text("OLD VERSION")
+
+            second = subprocess.run(
+                ["bash", str(INSTALLER)],
+                env=env,
+                capture_output=True,
+                text=True
+            )
+            self.assertEqual(second.returncode, 0, msg=second.stderr)
+
+            self.assertEqual(
+                executable.read_bytes(),
+                (PROJECT / "ogn-location-manager").read_bytes()
+            )
+
+
+    def test_failed_installation_restores_previous_version(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bin_dir = root / "usr/local/bin"
+            lib_dir = root / "usr/local/lib/ogn-location-manager"
+            fake_bin = root / "fake-bin"
+
+            bin_dir.mkdir(parents=True)
+            lib_dir.mkdir(parents=True)
+            fake_bin.mkdir()
+
+            executable = bin_dir / "ogn-location-manager"
+            uninstaller = lib_dir / "uninstall.sh"
+
+            executable.write_text("OLD EXECUTABLE")
+            uninstaller.write_text("OLD UNINSTALLER")
+
+            real_mv = subprocess.run(
+                ["bash", "-c", "command -v mv"],
+                capture_output=True,
+                text=True,
+                check=True
+            ).stdout.strip()
+
+            wrapper = fake_bin / "mv"
+            wrapper.write_text(
+                "#!/bin/bash\n"
+                "count=0\n"
+                'if [[ -f "$MV_COUNT_FILE" ]]; then '
+                'read -r count < "$MV_COUNT_FILE"; fi\n'
+                "count=$((count + 1))\n"
+                'printf "%s\\n" "$count" > "$MV_COUNT_FILE"\n'
+                'if [[ "$count" -eq 2 ]]; then exit 73; fi\n'
+                'exec "$REAL_MV" "$@"\n'
+            )
+            wrapper.chmod(0o755)
+
+            env = os.environ.copy()
+            env["DESTDIR"] = str(root)
+            env["PREFIX"] = "/usr/local"
+            env["REAL_MV"] = real_mv
+            env["MV_COUNT_FILE"] = str(root / "mv-count")
+            env["PATH"] = str(fake_bin) + os.pathsep + env["PATH"]
+
+            result = subprocess.run(
+                ["bash", str(INSTALLER)],
+                env=env,
+                capture_output=True,
+                text=True
+            )
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(executable.read_text(), "OLD EXECUTABLE")
+            self.assertEqual(uninstaller.read_text(), "OLD UNINSTALLER")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
