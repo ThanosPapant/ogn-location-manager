@@ -48,7 +48,9 @@ The existing FlightLGo RADIUS value is preserved.
 If FlightLGo is installed but stopped, it is left unchanged and is not
 started automatically.
 
-If a FlightLGo service is detected but its environment file cannot be identified, read or validated, the manager stops before changing either configuration. It never silently skips an incomplete FlightLGo integration.\n\nFlightLGo is optional and is not required for OGN Location Manager to work.
+If a FlightLGo service is detected but its environment file cannot be identified, read or validated, the manager stops before changing either configuration. It never silently skips an incomplete FlightLGo integration.
+
+FlightLGo is optional and is not required for OGN Location Manager to work.
 
 FlightLGo connects to the OGN APRS stream, monitors aircraft activity within
 a radius around an airfield and helps detect takeoffs and landings and report

@@ -352,6 +352,42 @@ def service_state_unchanged(service, was_active):
     return service_active(service) == was_active
 
 
+def configuration_unchanged(path, expected):
+    try:
+        return read_file_text(path) == expected
+    except OSError:
+        return False
+
+
+def preflight_check(
+    ogn_config,
+    original_ogn,
+    ogn_service,
+    ogn_was_active,
+    flight_service=None,
+    flight_file=None,
+    original_flight=None,
+    flightlgo_was_active=False
+):
+    if not configuration_unchanged(ogn_config, original_ogn):
+        return "OGN configuration changed during confirmation."
+
+    if not service_state_unchanged(ogn_service, ogn_was_active):
+        return "OGN service state changed during confirmation."
+
+    if flight_file is not None and original_flight is not None:
+        if not configuration_unchanged(flight_file, original_flight):
+            return "FlightLGo configuration changed during confirmation."
+
+    if flight_service is not None:
+        if not service_state_unchanged(
+            flight_service, flightlgo_was_active
+        ):
+            return "FlightLGo service state changed during confirmation."
+
+    return None
+
+
 def discover_flightlgo():
     services = systemd_service_details()
     matches = []
@@ -584,6 +620,7 @@ def main():
     print("================================")
 
     ogn_service, startup_script, launcher_config = discover_ogn_service()
+    ogn_was_active = service_active(ogn_service)
     config = discover_ogn_config(launcher_config)
     original_ogn = read_file_text(config)
 
@@ -684,14 +721,21 @@ def main():
         print("Cancelled. No changes were made.")
         return
 
-    if flight_service and not service_state_unchanged(
-        flight_service, flightlgo_was_active
-    ):
-        print("\nCANCELLED: FlightLGo service state changed during confirmation.")
+    preflight_error = preflight_check(
+        config,
+        original_ogn,
+        ogn_service,
+        ogn_was_active,
+        flight_service,
+        flight_file,
+        original_flight,
+        flightlgo_was_active
+    )
+    if preflight_error:
+        print("\nCANCELLED:", preflight_error)
         print("No configuration files were changed. Please run the tool again.")
         return
 
-    ogn_was_active = service_active(ogn_service)
     backups = []
 
     try:
