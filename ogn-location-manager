@@ -1,0 +1,729 @@
+#!/usr/bin/env python3
+
+import os
+import re
+import sys
+import shlex
+import shutil
+import tempfile
+import subprocess
+from pathlib import Path
+from datetime import datetime
+
+
+
+
+def stop(message):
+    print("\nERROR:", message)
+    sys.exit(1)
+
+
+def run_command(command):
+    return subprocess.run(
+        command, capture_output=True, text=True
+    )
+
+
+def systemd_service_details():
+    global _systemd_details_cache
+
+    if _systemd_details_cache is not None:
+        return _systemd_details_cache
+
+    result = run_command([
+        "systemctl", "show",
+        "--type=service",
+        "-p", "Id",
+        "-p", "ExecStart",
+        "-p", "EnvironmentFiles",
+        "--no-pager"
+    ])
+
+    if result.returncode != 0:
+        stop("Could not inspect systemd services.")
+
+    services = {}
+
+    for block in result.stdout.split("\n\n"):
+        properties = {}
+
+        for line in block.splitlines():
+            key, separator, value = line.partition("=")
+            if separator:
+                properties[key] = value
+
+        unit = properties.get("Id")
+        if unit:
+            services[unit] = properties
+
+    _systemd_details_cache = services
+    return services
+
+
+_systemd_details_cache = None
+
+
+def discover_ogn_service():
+    services = systemd_service_details()
+    matches = []
+
+    for unit, properties in services.items():
+        info = properties.get("ExecStart", "")
+
+        for script_name in re.findall(r"path=([^ ;}]+)", info):
+            script = Path(script_name)
+
+            if not script.is_file():
+                continue
+
+            try:
+                content = script.read_text(errors="ignore")
+            except OSError:
+                continue
+
+            if "procServ" not in content:
+                continue
+
+            conf_match = re.search(
+                r"(?m)^\s*conf=['\"]?([^'\"\s]+)",
+                content
+            )
+
+            if not conf_match:
+                continue
+
+            launcher = Path(conf_match.group(1))
+
+            if launcher.is_file():
+                matches.append((unit, script, launcher))
+                break
+
+    unique = {
+        (unit, str(script), str(launcher)):
+        (unit, script, launcher)
+        for unit, script, launcher in matches
+    }
+
+    if len(unique) != 1:
+        stop(
+            "Could not identify one unique OGN startup service. "
+            "No changes were made."
+        )
+
+    return next(iter(unique.values()))
+
+
+def discover_ogn_config(launcher):
+    if not launcher.is_file():
+        stop("OGN launcher configuration file not found.")
+
+    found = []
+
+    for line in launcher.read_text().splitlines():
+        try:
+            parts = shlex.split(line, comments=True)
+        except ValueError:
+            continue
+
+        if len(parts) < 5:
+            continue
+
+        candidate = Path(parts[2]) / parts[4]
+
+        if candidate.is_file():
+            found.append(candidate.resolve())
+
+    configs = list(dict.fromkeys(found))
+
+    if len(configs) != 1:
+        stop("Could not identify one unique active OGN configuration.")
+
+    return configs[0]
+
+
+def extract_block(text, name):
+    match = re.search(
+        rf"\b{re.escape(name)}\s*:\s*\{{", text
+    )
+
+    if not match:
+        stop(f"Cannot find {name} section.")
+
+    start = match.end()
+    depth = 1
+
+    for pos in range(start, len(text)):
+        if text[pos] == "{":
+            depth += 1
+        elif text[pos] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:pos]
+
+    stop(f"Cannot read {name} section.")
+
+
+def read_value(block, name):
+    match = re.search(
+        rf"\b{re.escape(name)}\s*=\s*([^;]+);",
+        block
+    )
+
+    if not match:
+        stop(f"Cannot find {name}.")
+
+    return match.group(1).strip().strip('"')
+
+
+def update_value(text, section, name, value):
+    header = re.search(
+        rf"\b{re.escape(section)}\s*:\s*\{{",
+        text
+    )
+
+    if not header:
+        stop(f"Cannot find {section} section.")
+
+    body_start = header.end()
+    depth = 1
+
+    for pos in range(body_start, len(text)):
+        if text[pos] == "{":
+            depth += 1
+        elif text[pos] == "}":
+            depth -= 1
+            if depth == 0:
+                body_end = pos
+                break
+    else:
+        stop(f"Cannot read {section} section.")
+
+    body = text[body_start:body_end]
+
+    field = re.search(
+        rf"(\b{re.escape(name)}\s*=\s*)([^;]+)(;)",
+        body
+    )
+
+    if not field:
+        stop(f"Cannot update {name}.")
+
+    new_body = (
+        body[:field.start(2)]
+        + value
+        + body[field.end(2):]
+    )
+
+    return text[:body_start] + new_body + text[body_end:]
+
+def ask_number(label, current, minimum, maximum):
+    while True:
+        answer = input(f"{label} [{current}]: ").strip()
+
+        if not answer:
+            return str(current)
+
+        try:
+            value = float(answer)
+            if minimum <= value <= maximum:
+                return str(value)
+        except ValueError:
+            pass
+
+        print(f"Please enter a number between {minimum} and {maximum}.")
+
+
+def ask_text(label, current, pattern, maximum):
+    while True:
+        answer = input(f"{label} [{current}]: ").strip()
+
+        if not answer:
+            return current
+
+        if len(answer) <= maximum and re.fullmatch(pattern, answer):
+            return answer
+
+        print("Invalid value. Please try again.")
+
+
+def service_exists(service):
+    result = run_command(
+        ["systemctl", "show", service, "-p", "LoadState", "--value"]
+    )
+    return result.returncode == 0 and result.stdout.strip() != "not-found"
+
+
+def service_active(service):
+    return run_command(
+        ["systemctl", "is-active", "--quiet", service]
+    ).returncode == 0
+
+
+def discover_flightlgo():
+    services = systemd_service_details()
+    matches = []
+
+    for unit, properties in services.items():
+        output = (
+            properties.get("ExecStart", "")
+            + "\n"
+            + properties.get("EnvironmentFiles", "")
+        )
+
+        if not re.search(r"flightlgo", output, re.IGNORECASE):
+            continue
+
+        env_match = re.search(
+            r"(/[^\s;{}]+\.env)",
+            properties.get("EnvironmentFiles", "")
+        )
+
+        if not env_match:
+            continue
+
+        env_file = Path(env_match.group(1))
+
+        if not env_file.is_file():
+            continue
+
+        try:
+            content = read_file_text(env_file)
+        except OSError:
+            continue
+
+        required = ("ICAO", "LAT", "LNG", "RADIUS")
+        if not all(
+            re.search(rf"(?m)^\s*{key}=", content)
+            for key in required
+        ):
+            continue
+
+        matches.append((unit, env_file))
+
+    if len(matches) > 1:
+        stop("Multiple FlightLGo installations found. No changes were made.")
+
+    return matches[0] if matches else None
+
+
+def read_env(path):
+    values = {}
+
+    for line in read_file_text(path).splitlines():
+        match = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)=(.*)$", line)
+        if match:
+            values[match.group(1)] = match.group(2).strip().strip('"').strip("'")
+
+    return values
+
+
+def update_env(original, values):
+    lines = original.splitlines(keepends=True)
+    updated_keys = set()
+
+    newline_match = re.search(r"\r\n|\n|\r", original)
+    default_newline = newline_match.group(0) if newline_match else "\n"
+
+    for index, raw_line in enumerate(lines):
+        ending_match = re.search(r"(\r\n|\n|\r)$", raw_line)
+        ending = ending_match.group(1) if ending_match else ""
+        line = raw_line[:-len(ending)] if ending else raw_line
+
+        match = re.match(
+            r"^(\s*)([A-Za-z_][A-Za-z0-9_]*)=(.*)$",
+            line
+        )
+
+        if match and match.group(2) in values:
+            key = match.group(2)
+            lines[index] = (
+                match.group(1) + key + "=" + values[key] + ending
+            )
+            updated_keys.add(key)
+
+    missing = [
+        key + "=" + value
+        for key, value in values.items()
+        if key not in updated_keys
+    ]
+
+    if missing:
+        if lines and not lines[-1].endswith(("\n", "\r")):
+            lines[-1] += default_newline
+
+        for index, line in enumerate(missing):
+            is_last = index == len(missing) - 1
+            had_trailing_newline = original.endswith(("\n", "\r"))
+            ending = default_newline if (
+                not is_last or had_trailing_newline
+            ) else ""
+            lines.append(line + ending)
+
+    return "".join(lines)
+
+def read_file_text(path):
+    with path.open("r", encoding="utf-8", newline="") as handle:
+        return handle.read()
+
+
+def backup_file(path):
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    backup = path.with_name(path.name + ".backup-" + timestamp)
+    counter = 1
+
+    while backup.exists():
+        backup = path.with_name(
+            path.name + ".backup-" + timestamp + f"-{counter}"
+        )
+        counter += 1
+
+    shutil.copy2(path, backup)
+
+    if path.read_bytes() != backup.read_bytes():
+        backup.unlink(missing_ok=True)
+        raise RuntimeError("Backup verification failed: " + str(path))
+
+    return backup
+
+
+def write_file(path, content):
+    original_stat = path.stat()
+    fd, temp_name = tempfile.mkstemp(
+        prefix=path.name + ".ogn-",
+        dir=str(path.parent)
+    )
+    temp = Path(temp_name)
+
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+
+        shutil.copystat(path, temp)
+        os.chown(temp, original_stat.st_uid, original_stat.st_gid)
+        os.replace(temp, path)
+
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+    except Exception:
+        if temp.exists():
+            temp.unlink()
+        raise
+
+
+def verify_ogn_processes(config):
+    expected = {"ogn-rf", "ogn-decode"}
+    found = set()
+    config_dir = Path(os.path.realpath(config.parent))
+    config_name = config.name
+
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit():
+            continue
+
+        try:
+            raw = (proc / "cmdline").read_bytes()
+            args = [
+                item.decode(errors="replace")
+                for item in raw.split(b"\0") if item
+            ]
+            if not args:
+                continue
+
+            executable = os.path.basename(args[0])
+            if executable not in expected:
+                continue
+
+            if config_name not in args[1:]:
+                continue
+
+            process_dir = Path(os.path.realpath(proc / "cwd"))
+            if process_dir != config_dir:
+                continue
+
+            found.add(executable)
+
+        except (OSError, PermissionError):
+            continue
+
+    return found == expected, found
+
+
+def wait_for_ogn_processes(config):
+    import time
+
+    for _ in range(20):
+        ok, found = verify_ogn_processes(config)
+        if ok:
+            return True, found
+        time.sleep(0.5)
+
+    return False, found
+
+
+def main():
+    if os.geteuid() != 0:
+        stop("Please run with sudo.")
+
+    print("\n================================")
+    print("       OGN LOCATION MANAGER")
+    print("================================")
+
+    ogn_service, startup_script, launcher_config = discover_ogn_service()
+    config = discover_ogn_config(launcher_config)
+    original_ogn = read_file_text(config)
+
+    position = extract_block(original_ogn, "Position")
+    aprs = extract_block(original_ogn, "APRS")
+
+    current_call = read_value(aprs, "Call")
+    current_lat = read_value(position, "Latitude")
+    current_lon = read_value(position, "Longitude")
+    current_alt = read_value(position, "Altitude")
+
+    print("\nOGN RECEIVER SETTINGS")
+    print("---------------------")
+    print("Configuration:", config)
+    print("Callsign:", current_call)
+    print("Latitude:", current_lat)
+    print("Longitude:", current_lon)
+    print("Altitude:", current_alt, "m")
+
+    print("\nEnter new values. Press ENTER to keep the current value.")
+
+    new_call = ask_text(
+        "Station callsign", current_call,
+        r"[A-Za-z0-9_-]+", 9
+    )
+    new_lat = ask_number("Receiver latitude", current_lat, -90, 90)
+    new_lon = ask_number("Receiver longitude", current_lon, -180, 180)
+    new_alt = ask_number(
+        "Receiver altitude in metres", current_alt, -500, 10000
+    )
+
+    new_ogn = original_ogn
+    new_ogn = update_value(
+        new_ogn, "Position", "Latitude",
+        f"{float(new_lat):+.6f}"
+    )
+    new_ogn = update_value(
+        new_ogn, "Position", "Longitude",
+        f"{float(new_lon):+.6f}"
+    )
+    new_ogn = update_value(
+        new_ogn, "Position", "Altitude",
+        str(round(float(new_alt)))
+    )
+    new_ogn = update_value(
+        new_ogn, "APRS", "Call", f'"{new_call}"'
+    )
+
+    flight_discovery = discover_flightlgo()
+    flight_service = None
+    flight_file = None
+    original_flight = None
+    new_flight = None
+    flightlgo_was_active = False
+
+    if flight_discovery:
+        flight_service, flight_file = flight_discovery
+        flightlgo_was_active = service_active(flight_service)
+
+        if flightlgo_was_active:
+            original_flight = read_file_text(flight_file)
+            new_flight = update_env(original_flight, {
+                "ICAO": new_call,
+                "LAT": f"{float(new_lat):.6f}",
+                "LNG": f"{float(new_lon):.6f}"
+            })
+
+            print("\nFLIGHTLGO DETECTED AND RUNNING")
+            print("--------------------------------")
+            print("Its station identifier and coordinates will")
+            print("automatically be synchronized with the OGN receiver.")
+            print("The existing monitoring radius will be preserved.")
+        else:
+            print("\nFLIGHTLGO DETECTED BUT NOT RUNNING")
+            print("----------------------------------")
+            print("FlightLGo settings will not be changed.")
+            print("The service will not be started automatically.")
+    else:
+        print("\nFlightLGo was not detected. Skipping.")
+
+    if new_ogn == original_ogn and (
+        new_flight is None or new_flight == original_flight
+    ):
+        print("\nNo changes required. Configuration is already synchronized.")
+        return
+
+    print("\nPLEASE REVIEW THE CHANGES")
+    print("-------------------------")
+    print("OGN callsign:", new_call)
+    print("OGN latitude:", f"{float(new_lat):+.6f}")
+    print("OGN longitude:", f"{float(new_lon):+.6f}")
+
+    if new_flight is not None:
+        print("FlightLGo will receive the same callsign and coordinates.")
+
+    confirm = input("\nApply changes? Type YES to continue: ").strip()
+    if confirm != "YES":
+        print("Cancelled. No changes were made.")
+        return
+
+    ogn_was_active = service_active(ogn_service)
+    backups = []
+
+    try:
+        if new_ogn != original_ogn:
+            backups.append((config, backup_file(config)))
+            write_file(config, new_ogn)
+
+            if read_file_text(config) != new_ogn:
+                raise RuntimeError("OGN configuration write verification failed.")
+
+        if new_flight is not None and new_flight != original_flight:
+            backups.append((flight_file, backup_file(flight_file)))
+            write_file(flight_file, new_flight)
+
+            if read_file_text(flight_file) != new_flight:
+                raise RuntimeError("FlightLGo configuration write verification failed.")
+
+        if new_ogn != original_ogn and ogn_was_active:
+            print("\nRestarting OGN service...")
+            result = run_command(["systemctl", "restart", ogn_service])
+            if result.returncode != 0 or not service_active(ogn_service):
+                raise RuntimeError("OGN service restart failed.")
+
+            print("Verifying OGN receiver processes...")
+            ok, found = wait_for_ogn_processes(config)
+            if not ok:
+                raise RuntimeError(
+                    "OGN process verification failed. "
+                    "ogn-rf and ogn-decode were not both detected."
+                )
+
+            print("ogn-rf: RUNNING")
+            print("ogn-decode: RUNNING")
+
+        if (
+            new_flight is not None
+            and new_flight != original_flight
+            and flightlgo_was_active
+        ):
+            print("\nRestarting FlightLGo...")
+            result = run_command(["systemctl", "restart", flight_service])
+            if result.returncode != 0 or not service_active(flight_service):
+                raise RuntimeError("FlightLGo restart failed.")
+
+            print("FlightLGo: RUNNING")
+
+        print("\nSUCCESS: Configuration update completed.")
+        for path, backup in backups:
+            print("Backup created:", backup)
+
+        print("\nOGN Location Manager finished.")
+
+    except Exception as error:
+        print("\nERROR:", error)
+        print("Starting verified rollback...")
+        rollback_errors = []
+        restored_paths = set()
+
+        for path, backup in reversed(backups):
+            try:
+                original_content = read_file_text(backup)
+                write_file(path, original_content)
+
+                if read_file_text(path) != original_content:
+                    raise RuntimeError("Content verification failed.")
+
+                print("RESTORED AND VERIFIED:", path)
+                restored_paths.add(path)
+
+            except Exception as rollback_error:
+                message = f"{path}: {rollback_error}"
+                rollback_errors.append(message)
+                print("RESTORE FAILED:", message)
+
+        if new_ogn != original_ogn and ogn_was_active and config in restored_paths:
+            print("\nRestarting OGN with restored configuration...")
+            try:
+                result = run_command(
+                    ["systemctl", "restart", ogn_service]
+                )
+                if result.returncode != 0:
+                    raise RuntimeError(
+                        result.stderr.strip()
+                        or result.stdout.strip()
+                        or "systemctl restart failed."
+                    )
+
+                ok, found = wait_for_ogn_processes(config)
+                if not ok:
+                    raise RuntimeError(
+                        "OGN processes could not be verified."
+                    )
+
+                print("OGN ROLLBACK: VERIFIED")
+                for name in sorted(found):
+                    print(f"  {name}: RUNNING")
+
+            except Exception as rollback_error:
+                rollback_errors.append(
+                    f"OGN service: {rollback_error}"
+                )
+                print("OGN ROLLBACK FAILED:", rollback_error)
+
+        if (
+            new_flight is not None
+            and new_flight != original_flight
+            and flightlgo_was_active
+            and flight_file in restored_paths
+        ):
+            print("\nRestarting FlightLGo with restored configuration...")
+            try:
+                result = run_command(
+                    ["systemctl", "restart", flight_service]
+                )
+                if result.returncode != 0:
+                    raise RuntimeError(
+                        result.stderr.strip()
+                        or result.stdout.strip()
+                        or "systemctl restart failed."
+                    )
+
+                if not service_active(flight_service):
+                    raise RuntimeError(
+                        "FlightLGo is not active after restart."
+                    )
+
+                print("FLIGHTLGO ROLLBACK: VERIFIED")
+
+            except Exception as rollback_error:
+                rollback_errors.append(
+                    f"FlightLGo service: {rollback_error}"
+                )
+                print("FLIGHTLGO ROLLBACK FAILED:", rollback_error)
+
+        print("\n===== ROLLBACK RESULT =====")
+
+        if rollback_errors:
+            print("CRITICAL ERROR: ROLLBACK COULD NOT BE FULLY VERIFIED.")
+            for item in rollback_errors:
+                print(" -", item)
+            print("Please inspect the configuration and services manually.")
+        else:
+            print("ROLLBACK VERIFIED.")
+            print("Original configuration files were restored.")
+            print("Previously running services passed their checks.")
+
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
