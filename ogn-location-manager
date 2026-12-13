@@ -19,9 +19,14 @@ def stop(message):
 
 
 def run_command(command):
-    return subprocess.run(
-        command, capture_output=True, text=True
-    )
+    try:
+        return subprocess.run(
+            command, capture_output=True, text=True, timeout=30
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(
+            f"Command timed out after 30 seconds: {command[0]}"
+        ) from error
 
 
 def systemd_service_details():
@@ -259,6 +264,10 @@ def service_active(service):
     ).returncode == 0
 
 
+def service_state_unchanged(service, was_active):
+    return service_active(service) == was_active
+
+
 def discover_flightlgo():
     services = systemd_service_details()
     matches = []
@@ -402,6 +411,7 @@ def write_file(path, content):
 
         shutil.copystat(path, temp)
         os.chown(temp, original_stat.st_uid, original_stat.st_gid)
+        os.chmod(temp, original_stat.st_mode & 0o7777)
         os.replace(temp, path)
 
         dir_fd = os.open(path.parent, os.O_RDONLY)
@@ -573,6 +583,13 @@ def main():
     confirm = input("\nApply changes? Type YES to continue: ").strip()
     if confirm != "YES":
         print("Cancelled. No changes were made.")
+        return
+
+    if flight_service and not service_state_unchanged(
+        flight_service, flightlgo_was_active
+    ):
+        print("\nCANCELLED: FlightLGo service state changed during confirmation.")
+        print("No configuration files were changed. Please run the tool again.")
         return
 
     ogn_was_active = service_active(ogn_service)
